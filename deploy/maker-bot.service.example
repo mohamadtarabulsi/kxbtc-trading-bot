@@ -1,0 +1,29 @@
+[Unit]
+Description=kxbtc-trading-bot service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tradingbot
+WorkingDirectory=/srv/kxbtc-trading-bot
+EnvironmentFile=/srv/kxbtc-trading-bot/.env
+ExecStart=/srv/kxbtc-trading-bot/.venv/bin/python3 /srv/kxbtc-trading-bot/maker_bot.py
+NoNewPrivileges=true
+UMask=0077
+Restart=on-failure
+RestartSec=30
+StartLimitBurst=5
+StartLimitIntervalSec=300
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=maker-bot
+
+# Graceful shutdown — send SIGTERM, wait 30s for cleanup
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

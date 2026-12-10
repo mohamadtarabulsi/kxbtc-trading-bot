@@ -1,49 +1,32 @@
 # KXBTC Trading Bot
 
-Watch a Kalshi 15-minute Bitcoin market and submit a limit buy when the selected outcome is offered at or below a price you set. Each run submits at most one immediate-or-cancel order. Any unfilled quantity is canceled by Kalshi.
+KXBTC is a Kalshi trading and monitoring system for 15-minute Bitcoin contracts. It includes a maker bot, a scanner for manual trading signals, and an alternate immediate-or-cancel (IOC) strategy.
 
-## Install
+## Run the maker bot
 
-Use Python 3.11 or newer.
+Use Python 3.11 or newer from the repository directory.
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
+cp .env.example .env
 ```
 
-## Preview and trade
+Generate an API key in your regular [Kalshi account](https://kalshi.com/account/profile). Set `KALSHI_API_KEY_ID` and `KALSHI_PRIVATE_KEY_PATH` in your local `.env`. The path points to your downloaded PEM file. Base64-encoded PEM is supported through `KALSHI_PRIVATE_KEY_B64`. Both Ed25519 and RSA work.
 
 ```sh
-python trade.py --list
-python trade.py --ticker YOUR_KXBTC15M_TICKER --side yes --max-price-cents 40 --contracts 1 --wait-seconds 0
+python maker_bot.py --dry-run --auto
 ```
 
-These commands use Kalshi Demo. Preview requires no key. The second command checks the price once. Omit `--wait-seconds 0` to watch for up to 120 seconds, or set your own wait time.
+The dry run scans markets and simulates order placement when the strategy finds an entry. Set `KALSHI_ENABLE_LIVE_TRADING=true` and run `python maker_bot.py --auto` to submit orders on your regular account. Run `python maker_bot.py` to start in manual scanning mode. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` for optional alerts and commands. Use `/help`, `/scan`, `/strategy`, and `/auto on` to inspect the scanner, switch strategies, and turn on automatic entries. Use a distinct `KALSHI_ORDER_PREFIX` for each runner so order cleanup is scoped to that runner.
 
-To submit an order, generate a key in **your** [Kalshi Demo account](https://demo.kalshi.co/) and store the downloaded private key outside the repository. The bot supports Ed25519 and RSA keys.
+The maker combines a four-exchange BTC feed with Kalshi WebSocket quotes, trend and volatility filters, expiry and repricing logic, order and fill tracking, position recovery, and risk controls. `python simple_bot.py` runs the alternate IOC strategy, including its own entry, exit, and settlement logic. Use a separate account or subaccount when you run multiple strategies so their positions and balances stay independent.
 
-```sh
-export KALSHI_API_KEY_ID='your-demo-key-id'
-export KALSHI_PRIVATE_KEY_PATH="$HOME/.config/kalshi/demo.pem"
-python trade.py --ticker YOUR_KXBTC15M_TICKER --side yes --max-price-cents 40 --contracts 1 --execute
-```
+To use the optional [Kalshi Demo environment](https://docs.kalshi.com/getting_started/demo_env), set `USE_DEMO=true` and supply a separate demo key. See [Kalshi's API key guide](https://docs.kalshi.com/getting_started/api_keys).
 
-For production, use your production key and market ticker. Add both `--live` and `--execute` to place an order that can use real funds. `--live` by itself only previews production prices. Contract quantity and the order limit bound the premium for the run before fees. The example price is illustrative.
+## Session data
 
-If a submission response is inconclusive, check the printed client order ID and your order history before starting another run.
-
-## Market data and offline replay
-
-```sh
-python market_data.py
-python market_data.py --list
-python market_data.py --ticker YOUR_KXBTC15M_TICKER
-python market_data.py --replay example_book.jsonl
-```
-
-The first command replays fictional order-book data. The list and ticker commands read public production data.
-
-[Kalshi API keys](https://docs.kalshi.com/getting_started/api_keys) · [Demo environment](https://docs.kalshi.com/getting_started/demo_env) · [Order API](https://docs.kalshi.com/api-reference/orders/create-order-v2)
+The strategies use live market feeds. Credentials stay in your local environment. The maker recovers open positions through Kalshi, and in-app session statistics reset on restart. Use your Kalshi account for trade history. The repository includes the unit tests and a systemd example.
 
 MIT licensed.
