@@ -18,7 +18,7 @@ def public_get(path, **params):
         return json.load(response)
 
 
-def active_markets():
+def active_markets(fetch=public_get):
     """Fetch open 15-minute Bitcoin market tickers, following cursor pages."""
     cursor = None
     used = set()
@@ -26,7 +26,7 @@ def active_markets():
         params = {"series_ticker": "KXBTC15M", "status": "open"}
         if cursor:
             params["cursor"] = cursor
-        data = public_get("/markets", **params)
+        data = fetch("/markets", **params)
         yield from (entry["ticker"] for entry in data["markets"])
         cursor = data.get("cursor")
         if not cursor:

@@ -1,17 +1,49 @@
 # KXBTC Trading Bot
 
-The public edition contains the market data portion of KXBTC. It discovers open 15-minute Bitcoin markets on Kalshi, reads both sides of an order book, and replays order book updates using exact decimal arithmetic.
+Watch a Kalshi 15-minute Bitcoin market and submit a limit buy when the selected outcome is offered at or below a price you set. Each run submits at most one immediate-or-cancel order. Any unfilled quantity is canceled by Kalshi.
 
-## Quick start
+## Install
 
-Python 3.11 or newer. The example runs offline with fictional data.
+Use Python 3.11 or newer.
 
 ```sh
-python3 market_data.py
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
-To fetch current public market data, run `python3 market_data.py --list`, then pass a ticker from the output to `python3 market_data.py --ticker TICKER`. Requests use [Kalshi's public market data API](https://docs.kalshi.com/getting_started/quick_start_market_data). The project includes no order submission.
+## Preview and trade
 
-The first line of a replay JSONL file contains a market ticker and an initial `orderbook_fp` snapshot. Each later line contains a side, a price, and a signed change in quantity. Run `python3 market_data.py --replay PATH` to inspect your own fixture.
+```sh
+python trade.py --list
+python trade.py --ticker YOUR_KXBTC15M_TICKER --side yes --max-price-cents 40 --contracts 1 --wait-seconds 0
+```
+
+These commands use Kalshi Demo. Preview requires no key. The second command checks the price once. Omit `--wait-seconds 0` to watch for up to 120 seconds, or set your own wait time.
+
+To submit an order, generate a key in **your** [Kalshi Demo account](https://demo.kalshi.co/) and store the downloaded private key outside the repository. The bot supports Ed25519 and RSA keys.
+
+```sh
+export KALSHI_API_KEY_ID='your-demo-key-id'
+export KALSHI_PRIVATE_KEY_PATH="$HOME/.config/kalshi/demo.pem"
+python trade.py --ticker YOUR_KXBTC15M_TICKER --side yes --max-price-cents 40 --contracts 1 --execute
+```
+
+For production, use your production key and market ticker. Add both `--live` and `--execute` to place an order that can use real funds. `--live` by itself only previews production prices. Contract quantity and the order limit bound the premium for the run before fees. The example price is illustrative.
+
+If a submission response is inconclusive, check the printed client order ID and your order history before starting another run.
+
+## Market data and offline replay
+
+```sh
+python market_data.py
+python market_data.py --list
+python market_data.py --ticker YOUR_KXBTC15M_TICKER
+python market_data.py --replay example_book.jsonl
+```
+
+The first command replays fictional order-book data. The list and ticker commands read public production data.
+
+[Kalshi API keys](https://docs.kalshi.com/getting_started/api_keys) · [Demo environment](https://docs.kalshi.com/getting_started/demo_env) · [Order API](https://docs.kalshi.com/api-reference/orders/create-order-v2)
 
 MIT licensed.
