@@ -7,15 +7,18 @@ order management, settlement handling, and Telegram commands.
 
 import argparse
 import asyncio
+import dataclasses
 import logging
-import math
 import os
 import signal
+import sys
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
 
 from dotenv import load_dotenv
+
+import rules
 
 logger = logging.getLogger("maker_bot")
 
@@ -301,17 +304,12 @@ class StatsTracker:
 # ---------------------------------------------------------------------------
 
 class MakerBot:
-    """KXBTC15M Nexus — real-time orderbook, 1-min trend filter.
+    """KXBTC15M maker bot — real-time order book, rules-based entries.
 
-    Vol: max(EWMA, max_5min_move).
-    MR-adaptive distance with both-direction vol scaling:
-      MR 0-2 (frontrun):  $20 × clamp(hybrid_vol/20, 0.5, 3.0)
-      MR 2-4 (mid):       $100 × clamp(hybrid_vol/35, 0.5, 3.0)
-      MR 4-6 (late):      $200 × clamp(hybrid_vol/35, 0.5, 3.0)
-      MR 6+:              SKIP
-
-    Entry: 70-99c maker only.
-    Adaptive repost: 1s (MR<2), 10s (MR<4), 30s (MR>4).
+    Entry: the active strategy in rules.toml (checked by rules.evaluate)
+    must pass; then a post-only order goes in at our side's bid. While it
+    rests it is cancelled if the strategy's trend or average-move rules
+    stop holding, and reposted when the bid moves inside the bid range.
     Consecutive loss pause: 5 losses → 30 min halt.
     Hold to settlement.
     """
@@ -329,6 +327,13 @@ class MakerBot:
         load_dotenv()
         self.dry_run = dry_run
 
+        # ── Strategy system ──
+        # Entry strategies come from rules.toml (or $KXBTC_RULES); see
+        # rules.py. Loaded first so a bad rules file stops the bot before it
+        # connects to anything. /cap and /mr change the in-memory copy only,
+        # and /rules reload reads the file again.
+        self._load_rules()
+
         # Lazy imports to avoid circular / env issues at module load time
         from kalshi_client import KalshiClient
         from kalshi_ws import KalshiWS
@@ -343,45 +348,7 @@ class MakerBot:
 
         self.stats = StatsTracker()
 
-        # ── Strategy system ──
-        # Named strategies with switchable rules
-        # Each has: cap (max bid), min_bid (min bid), plus strategy-specific params
-        self._strategies = {
-            # Default strategy uses short-term trend alignment and a minimum
-            # volatility threshold, then holds filled positions to settlement.
-            "week1_vol20": {
-                "name": "Trend alignment + volatility floor",
-                "week1_vol20": True,
-                "mr_min": 0, "mr_max": 7,
-                "min_dist": 0,
-                "cap": 0.94, "min_bid": 0.75,
-                "min_vol": 20,
-            },
-            # Alternate bid-acceleration strategy.
-            "bidaccel_trend3": {
-                "name": "bidaccel + trend_min=3 (fallback)",
-                "bidaccel": True,
-                "mr_min": 0, "mr_max": 15,
-                "min_dist": 0,
-                "cap": 0.99, "min_bid": 0.10,
-            },
-            # Alternate trend strategy.
-            "evo1_verified": {
-                "name": "evo:1 verified (trend-3, MR 1-7)",
-                "evo1": True,
-                "mr_min": 1, "mr_max": 7,
-                "min_dist": 0,
-                "cap": 0.95, "min_bid": 0.55,
-            },
-        }
-        self._active_strategy = "week1_vol20"
         self._vol_scale_mode = "off"  # kept for /scan display only; no effect on active strategies
-        # Trend lookbacks (1m/3m/5m) are hardcoded ON for all active strategies
-        # (enforced directly in the entry branches). These flags are retained
-        # only so legacy display/log sites keep working.
-        self._trend_1m = True
-        self._trend_3m = True
-        self._trend_5m = True
         # Order state
         self.resting_order = None       # OrderTracker or None
         self.current_position = None    # dict with ticker, side, contracts, entry_price, mode, tier
@@ -411,13 +378,14 @@ class MakerBot:
         self._sizing_pct_normal = 0.15   # 15%
         self._sizing_pct_low = 0.20      # 20% (low vol)
 
-        # Bid history tracker for bidaccel_trend3 strategy.
+        # Bid history tracker for the bid_rising_minutes rule (see rules.py).
         # Samples every second. Stores (ticker, unix_ts, yes_bid, no_bid).
-        # Cleared on ticker change. Used to detect "bid rose ≥1c 3 consecutive
-        # 60-second intervals" by reading bid at now, now-60, now-120, now-180.
+        # Cleared on ticker change. Used to detect "bid rose ≥1c in each of
+        # the last N minutes" by reading the bid at now, now-60, now-120, ...
         from collections import deque
         self._bid_history = deque(maxlen=400)  # ~6.6 min at 1s cadence
         self._last_bid_snapshot_second = None
+        self._last_model_error = None  # last model failure logged (see _model_probability)
 
         # REST latency tracking
         self._last_rest_latency = 0.0
@@ -504,23 +472,7 @@ class MakerBot:
                 await self._register_telegram_commands()
                 try:
                     strat = self._strategies[self._active_strategy]
-                    t1 = "ON" if self._trend_1m else "OFF"
-                    t3 = "ON" if self._trend_3m else "OFF"
-                    t5 = "ON" if self._trend_5m else "OFF"
-
-                    # Build strategy description
-                    if "evolved_tiers" in strat:
-                        tier_lines = []
-                        for et in strat["evolved_tiers"]:
-                            tier_lines.append(f"MR 0-{et['mr_max']}: d>=${et['dist']} cap {et['cap']:.0%}")
-                        strat_desc = "\n".join(f"\U000023F1 {t}" for t in tier_lines)
-                    elif "tiers" in strat:
-                        tier_lines = []
-                        for mr_max, dist_req in strat["tiers"]:
-                            tier_lines.append(f"MR 0-{mr_max}: d>=${dist_req}")
-                        strat_desc = "\n".join(f"\U000023F1 {t}" for t in tier_lines)
-                    else:
-                        strat_desc = f"\U000023F1 {strat['name']}"
+                    strat_desc = "\n".join(f"\U000023F1 {line}" for line in rules.describe(strat))
 
                     await self.telegram.send(
                         f"\U0001F7E2 BOT STARTED\n"
@@ -528,10 +480,9 @@ class MakerBot:
                         f"\U0001F4B0 Balance  ${balance}\n"
                         f"\U0001F4CA Record  {self.stats.wins}W/{self.stats.losses}L  ${self.stats.session_pnl:+.2f}\n"
                         f"\n"
-                        f"\U0001F3AF Strategy: {self._active_strategy} ({strat['name']})\n"
+                        f"\U0001F3AF Strategy: {self._active_strategy} ({strat.description})\n"
                         f"{strat_desc}\n"
                         f"\n"
-                        f"\U0001F6E1 Trend: 1m {t1} | 3m {t3} | 5m {t5}\n"
                         f"\U0001F4CA Vol scale: {self._vol_scale_mode}\n"
                         f"\U0001F4D6 Orderbook pricing | Maker only\n"
                     )
@@ -909,7 +860,7 @@ class MakerBot:
             vol_per_min = compute_vol_ewma_abs(btc_dict, now_ts)
         vol_scale = compute_vol_scale(vol_per_min)
 
-        # 9a. Bid-history snapshot for bidaccel_trend3 strategy.
+        # 9a. Bid-history snapshot for the bid_rising_minutes rule.
         # Snapshot every second from the live orderbook. Keeps ~6.6 min
         # per contract; cleared when ticker changes.
         try:
@@ -991,40 +942,20 @@ class MakerBot:
                 if not order.is_filled():
                     should_cancel = False
                     cancel_reason = ""
-                    _strat_live = self._strategies.get(self._active_strategy, {})
+                    _strat_live = self._strategies[self._active_strategy]
 
                     # Cancel if BTC crossed strike
                     if (order.side == "yes" and btc_price < strike) or \
                        (order.side == "no" and btc_price > strike):
                         should_cancel = True; cancel_reason = "btc_crossed"
 
-                    # Full trend re-check: all three lookbacks (1m/3m/5m)
-                    # must stay aligned with our side. Applies to all
-                    # active strategies that require trend_min=3.
+                    # Re-check the active strategy's trend and average-move
+                    # rules with the same code the entry check uses.
                     if not should_cancel:
                         candles_1m = [float(c) for c in self.price_feed.candle_closes_1min]
-                        if len(candles_1m) < 6:
-                            should_cancel = True; cancel_reason = "trend_insufficient_history"
-                        else:
-                            for idx, label in ((2, "1m"), (4, "3m"), (6, "5m")):
-                                btc_ago = candles_1m[-idx]
-                                if (side == "yes" and btc_price < btc_ago) or \
-                                   (side == "no" and btc_price > btc_ago):
-                                    should_cancel = True
-                                    cancel_reason = f"{label}_trend_reversed"
-                                    break
-
-                    # Vol re-check for week1_vol20
-                    if not should_cancel and _strat_live.get("week1_vol20"):
-                        min_vol_r = _strat_live.get("min_vol", 0)
-                        if min_vol_r > 0:
-                            candles_r = [float(c) for c in self.price_feed.candle_closes_1min]
-                            if len(candles_r) >= 3:
-                                avg_move_r = sum(abs(candles_r[i] - candles_r[i+1]) for i in range(len(candles_r)-1)) / max(len(candles_r)-1, 1)
-                                if avg_move_r < min_vol_r:
-                                    should_cancel = True; cancel_reason = f"vol_dropped_{avg_move_r:.0f}"
-                            else:
-                                should_cancel = True; cancel_reason = "vol_insufficient_history"
+                        rule_reason = rules.cancel_reason(_strat_live, side, btc_price, candles_1m)
+                        if rule_reason:
+                            should_cancel = True; cancel_reason = rule_reason
 
                     if should_cancel:
                         logger.info("ORDER CANCEL: %s", cancel_reason)
@@ -1034,9 +965,7 @@ class MakerBot:
                         new_bid = self._get_entry_bid(distance_sign)
                         old_bid = order.limit_price
                         if new_bid is not None and new_bid != old_bid:
-                            _rs = self._strategies.get(self._active_strategy, {})
-                            repost_cap = _rs.get("cap", 0.85)
-                            repost_min = _rs.get("min_bid", 0.01)
+                            repost_min, repost_cap = _strat_live.bid_range
                             if repost_min <= new_bid <= repost_cap:
                                 logger.info("REPOST: bid %.2f → %.2f (age %.0fs)", old_bid, new_bid, age)
                                 mode = order.mode; tier = order.tier
@@ -1054,111 +983,24 @@ class MakerBot:
                 pass
             else:
                 # ============================================================
-                # STRATEGY ENGINE: week1_vol20 (default) / bidaccel_trend3 /
-                # evo1_verified. Switch with /strategy <name>.
+                # STRATEGY ENGINE: the active strategy from rules.toml,
+                # checked by rules.evaluate(). Switch with /strategy <name>.
                 # ============================================================
-                strat = self._strategies.get(self._active_strategy, self._strategies["week1_vol20"])
-
-                # Check if entry qualifies
-                qualifies_now = False
-                entry_cap = strat.get("cap", 0.85)
-                vs = 1.0  # no vol scaling for active strategies
-
-                # Shared trend check — all three lookbacks (1m/3m/5m) must
-                # align with our side. Blocks if
-                # history is too short. Used by week1_vol20, bidaccel, evo1.
-                candles_1m_live = [float(c) for c in self.price_feed.candle_closes_1min]
-
-                def _trends_all_aligned():
-                    if len(candles_1m_live) < 6:
-                        return False
-                    for idx in (2, 4, 6):
-                        btc_ago = candles_1m_live[-idx]
-                        against = (side == "yes" and btc_price < btc_ago) or \
-                                  (side == "no" and btc_price > btc_ago)
-                        if against:
-                            return False
-                    return True
-
-                if strat.get("week1_vol20"):
-                    # week1_vol20 — DEFAULT. Requires ALL:
-                    #   (a) MR in [mr_min, mr_max]
-                    #   (b) distance >= min_dist
-                    #   (c) 5-min avg |Δ BTC| >= min_vol ($/min)
-                    #   (d) 1m/3m/5m BTC trends all aligned with our side
-                    # Bid range (min_bid..cap) enforced below at order post.
-                    mr_min_w = strat.get("mr_min", 0)
-                    mr_max_w = strat.get("mr_max", 7)
-                    min_dist_w = strat.get("min_dist", 0)
-                    min_vol_w = strat.get("min_vol", 0)
-                    if mr_min_w <= mr <= mr_max_w and abs_dist >= min_dist_w:
-                        vol_ok = True
-                        if min_vol_w > 0:
-                            if len(candles_1m_live) >= 3:
-                                avg_move = sum(abs(candles_1m_live[i] - candles_1m_live[i+1]) for i in range(len(candles_1m_live)-1)) / max(len(candles_1m_live)-1, 1)
-                                if avg_move < min_vol_w:
-                                    vol_ok = False
-                            else:
-                                vol_ok = False
-                        if vol_ok and _trends_all_aligned():
-                            qualifies_now = True
-                elif strat.get("bidaccel"):
-                    # bidaccel_trend3 fallback — bid acceleration + 3/3 trends.
-                    mr_min_b = strat.get("mr_min", 0)
-                    mr_max_b = strat.get("mr_max", 15)
-                    min_dist_b = strat.get("min_dist", 0)
-                    if mr_min_b <= mr <= mr_max_b and abs_dist >= min_dist_b and _trends_all_aligned():
-                        samples = [h for h in list(self._bid_history)
-                                   if h[0] == self._current_ticker]
-                        if len(samples) >= 4:
-                            now_sec_b = samples[-1][1]
-                            if now_sec_b - samples[0][1] >= 180:
-                                def _bid_at(target_ts):
-                                    closest = min(samples, key=lambda s: abs(s[1] - target_ts))
-                                    if abs(closest[1] - target_ts) > 20:
-                                        return None
-                                    return closest[2] if side == "yes" else closest[3]
-                                b_now = _bid_at(now_sec_b)
-                                b_60 = _bid_at(now_sec_b - 60)
-                                b_120 = _bid_at(now_sec_b - 120)
-                                b_180 = _bid_at(now_sec_b - 180)
-                                if None not in (b_now, b_60, b_120, b_180):
-                                    rose_3_bars = (
-                                        b_now - b_60 >= 0.01 and
-                                        b_60 - b_120 >= 0.01 and
-                                        b_120 - b_180 >= 0.01
-                                    )
-                                    if rose_3_bars:
-                                        qualifies_now = True
-                elif strat.get("evo1"):
-                    # evo:1 fallback — MR 1-7 + bid 0.55-0.95 + 3/3 trends.
-                    mr_min_e = strat.get("mr_min", 1)
-                    mr_max_e = strat.get("mr_max", 7)
-                    min_dist_e = strat.get("min_dist", 0)
-                    if mr_min_e <= mr <= mr_max_e and abs_dist >= min_dist_e and _trends_all_aligned():
-                        qualifies_now = True
-
-                if qualifies_now:
-                    cap = entry_cap
-                    min_bid = strat.get("min_bid", 0.01)
-                    bid = self._get_entry_bid(distance_sign)
-                    if bid is not None and min_bid <= bid <= cap:
-                        yes_ask_c = self.kalshi_ws.current_yes_ask
-                        yes_bid_c = self.kalshi_ws.current_yes_bid
-                        if yes_ask_c is not None and yes_bid_c is not None:
-                            # Skip if spread is too wide (>10c) — bid won't fill
-                            spread = abs(yes_ask_c - yes_bid_c)
-                            if spread <= 0.10 and self._auto_trade:
-                                mode = self._active_strategy
-                                tier = f"{self._active_strategy.upper()}d{abs_dist:.0f}"
-                                logger.info(
-                                    "%s ENTRY: dist=$%.0f mr=%.1f bid=%.2f vol=$%.0f vs=%.2f spread=%.0fc",
-                                    self._active_strategy.upper(), abs_dist, mr, bid, vol_per_min, vs, spread*100,
-                                )
-                                await self._post_maker_order(
-                                    distance_sign, bid, mode, tier,
-                                    mr=mr, dist=abs_dist, vol_scale=vs,
-                                )
+                qualifies_now, _, snap = self._evaluate_entry(btc_price, strike, mr)
+                if qualifies_now and self._auto_trade:
+                    bid = snap.bid
+                    spread = abs(snap.yes_ask - snap.yes_bid)
+                    vs = 1.0  # no vol scaling for rules strategies
+                    mode = self._active_strategy
+                    tier = f"{self._active_strategy.upper()}d{abs_dist:.0f}"
+                    logger.info(
+                        "%s ENTRY: dist=$%.0f mr=%.1f bid=%.2f vol=$%.0f vs=%.2f spread=%.0fc",
+                        self._active_strategy.upper(), abs_dist, mr, bid, vol_per_min, vs, spread*100,
+                    )
+                    await self._post_maker_order(
+                        distance_sign, bid, mode, tier,
+                        mr=mr, dist=abs_dist, vol_scale=vs,
+                    )
 
         # 12b. SCANNER/ALERTER — evaluate manual-trading signals every scan
         if self._alerts_enabled and self._current_ticker and self._current_strike:
@@ -1231,24 +1073,72 @@ class MakerBot:
     def _get_entry_bid(self, distance_sign):
         """Return the bid price in dollars (0-1 range) for our side.
 
-        Yes side: use yes_bid from WS (already in dollars).
-        No side: no_bid = 1 - yes_ask (already in dollars).
+        Yes side: yes_bid from WS. No side: 1 - yes_ask. None when the book
+        is missing or the bid is outside 1-99c (normal near expiry).
         """
-        yes_bid = self.kalshi_ws.current_yes_bid
-        yes_ask = self.kalshi_ws.current_yes_ask
+        side = "yes" if distance_sign > 0 else "no"
+        return rules.our_bid(side, self.kalshi_ws.current_yes_bid,
+                             self.kalshi_ws.current_yes_ask)
 
-        if yes_bid is None or yes_ask is None:
+    # ------------------------------------------------------------------
+    # Entry rules (rules.py)
+    # ------------------------------------------------------------------
+
+    def _load_rules(self, path=None):
+        """Load the rules file and make its active strategy current.
+
+        Raises rules.RulesError with a readable message if the file is
+        invalid or the active strategy's model cannot be used.
+        """
+        loaded = rules.load_rules(path)
+        rules.check_model(loaded.strategies[loaded.active], loaded.source.parent, loaded.source)
+        self._rules = loaded
+        self._strategies = dict(loaded.strategies)
+        self._active_strategy = loaded.active
+
+    def _rules_snapshot(self, btc_price, strike, mr):
+        """Current market state for rules.evaluate()."""
+        samples = [h for h in list(self._bid_history) if h[0] == self._current_ticker]
+        history = []
+        if samples:
+            newest = samples[-1][1]
+            history = [(newest - ts, yes_bid, no_bid) for _, ts, yes_bid, no_bid in samples]
+        return rules.snapshot_from_market(
+            btc_price=btc_price,
+            strike=strike,
+            minutes_remaining=mr,
+            closes_1m=[float(c) for c in self.price_feed.candle_closes_1min],
+            yes_bid=self.kalshi_ws.current_yes_bid,
+            yes_ask=self.kalshi_ws.current_yes_ask,
+            bid_history=history,
+            ts=time.time(),
+        )
+
+    def _model_probability(self, strategy, snap):
+        """The strategy's model probability for snap, or None on any error.
+
+        None means the model condition fails, so the bot does not enter.
+        Errors are logged once until the message changes.
+        """
+        try:
+            prob = rules.model_probability(strategy, snap, self._rules.source.parent)
+        except Exception as e:
+            message = f"{type(e).__name__}: {e}"
+            if message != self._last_model_error:
+                logger.warning("Model for %s failed: %s", strategy.name, message)
+                self._last_model_error = message
             return None
+        self._last_model_error = None
+        return prob
 
-        if distance_sign > 0:
-            bid = float(yes_bid)  # already in dollars
-        else:
-            bid = 1.0 - float(yes_ask)  # no_bid = 1 - yes_ask
-
-        # Sanity check — silently skip extreme prices (normal near expiry)
-        if bid < 0.01 or bid > 0.99:
-            return None
-        return bid
+    def _evaluate_entry(self, btc_price, strike, mr):
+        """Check the active strategy now. Returns (qualifies, reasons, snapshot)."""
+        strategy = self._strategies[self._active_strategy]
+        snap = self._rules_snapshot(btc_price, strike, mr)
+        if strategy.model:
+            snap.model_prob = self._model_probability(strategy, snap)
+        qualifies, reasons = rules.evaluate(strategy, snap)
+        return qualifies, reasons, snap
 
     # ------------------------------------------------------------------
     # Manual-trading scanner / alerter
@@ -2133,17 +2023,14 @@ class MakerBot:
 
                 # Strategy info
                 strat = self._strategies[self._active_strategy]
-                t1 = "1m" if self._trend_1m else ""
-                t3 = "3m" if self._trend_3m else ""
-                t5 = "5m" if self._trend_5m else ""
-                trend_str = "+".join(f for f in [t1, t3, t5] if f) or "OFF"
+                trend_str = "+".join(f"{n}m" for n in strat.trends) or "OFF"
 
                 kill_icon = "\U0001F7E2" if kill == "Active" else "\U0001F534"
                 await update.message.reply_text(
                     f"\U000020BF  ${btc:,.2f}  |  Strike ${self._current_strike:,.0f}\n"
                     f"\U0001F4CF Dist {dist_str}  |  MR {mr_str}m\n"
                     f"\U0001F4B3 Bid: {cur_bid_str} ({side_str})  |  Vol ${vol_per_min:.0f}/m [{regime}]\n"
-                    f"\U0001F3AF {self._active_strategy} ({strat['name']})  |  Trend: {trend_str}\n"
+                    f"\U0001F3AF {self._active_strategy} ({strat.description})  |  Trend: {trend_str}\n"
                     f"\n"
                     f"\U0001F3C6 {s.wins}W / {s.losses}L  ({wr:.1f}%)\n"
                     f"\U0001F4B5 PnL  ${s.session_pnl:+.2f}\n"
@@ -2175,56 +2062,19 @@ class MakerBot:
                     vol_per_min = compute_vol_ewma_abs(btc_dict, now_ts)
                     vol_scale = compute_vol_scale(vol_per_min)
 
-                vs_fr = max(0.5, min(vol_per_min / 20, 3.0))
-                vs_w1 = max(0.5, min(vol_per_min / 35, 3.0))
-
                 strat = self._strategies[self._active_strategy]
-                cap = strat.get("cap", 0.85)
-                min_bid = strat.get("min_bid", 0.01)
-
-                lines = [f"CONFIG — {self._active_strategy} ({strat['name']})"]
+                lines = [f"CONFIG — {self._active_strategy} ({strat.description})"]
                 lines.append(f"Vol: ${vol_per_min:.1f}/min")
                 lines.append("")
+                lines.append("Entry rules:")
+                lines.extend(f"  {line}" for line in rules.describe(strat))
 
-                # Show strategy tiers
                 vs_raw = vol_per_min / 35.0
                 if self._vol_scale_mode == "off": vs = 1.0
                 elif self._vol_scale_mode == "up": vs = max(1.0, min(vs_raw, 3.0))
                 else: vs = max(0.5, min(vs_raw, 3.0))
 
-                if strat.get("sr_strategy"):
-                    ewma = getattr(self.price_feed, 'ewma_vol', 0.0003)
-                    btc_now = float(self.price_feed.get_brti_proxy())
-                    r_prices = [float(c) for c in list(self.price_feed.candle_closes_1min)[-6:]]
-                    max_mv = max(abs(r_prices[i]-r_prices[i+1]) for i in range(len(r_prices)-1)) if len(r_prices)>=2 else 0
-                    vol_d = max(ewma * btc_now, max_mv)
-                    if vol_d < 10: vol_d = 10
-                    mr_now = self.compute_minutes_remaining() or 7
-                    exp_move = vol_d * math.sqrt(max(mr_now, 0.1))
-                    lines.append(f"G1-4 Original (SR-based):")
-                    lines.append(f"  MR 0-{strat['mr_max']}  |  d>=${strat['min_dist']}  |  SR>{strat['min_sr']}")
-                    lines.append(f"  Bid: {min_bid*100:.0f}-{cap*100:.0f}c")
-                    lines.append(f"  Vol: ${vol_d:.0f}/min  |  Exp move: ${exp_move:.0f}")
-                    lines.append(f"  Current SR threshold: d>${exp_move * strat['min_sr']:.0f}")
-                elif "evolved_tiers" in strat:
-                    lines.append("Evolved Tiers (T3 → T2 → T1):")
-                    for et in strat["evolved_tiers"]:
-                        eff_dist = et["dist"] * vs
-                        lines.append(f"  MR 0-{et['mr_max']}: d>=${et['dist']}"
-                                     f"{f' x {vs:.2f} = ${eff_dist:.0f}' if vs != 1.0 else ''}"
-                                     f"  bid {min_bid*100:.0f}-{et['cap']*100:.0f}c")
-                elif "tiers" in strat:
-                    lines.append("Distance Tiers:")
-                    for mr_max, dist_req in strat["tiers"]:
-                        eff_dist = dist_req * vs
-                        lines.append(f"  MR 0-{mr_max}: d>=${dist_req}"
-                                     f"{f' x {vs:.2f} = ${eff_dist:.0f}' if vs != 1.0 else ''}"
-                                     f"  bid {min_bid*100:.0f}-{cap*100:.0f}c")
-
-                t1 = "ON" if self._trend_1m else "OFF"
-                t3 = "ON" if self._trend_3m else "OFF"
-                t5 = "ON" if self._trend_5m else "OFF"
-                lines.append(f"\nTrend: 1m {t1} | 3m {t3} | 5m {t5}")
+                lines.append("")
                 lines.append(f"Vol scale: {self._vol_scale_mode} (vs={vs:.2f})")
                 lines.append(f"Sizing: {self._sizing_pct_normal*100:.1f}%")
                 lines.append(f"Repost: 1s/10s/30s adaptive")
@@ -2345,12 +2195,12 @@ class MakerBot:
             await update.message.reply_text(
                 "KXBTC15M SCANNER BOT\n"
                 "(auto-trade OFF — manual filling)\n\n"
-                "Scanner rule:\n"
+                "Alert rule (/alerts):\n"
                 "  MR 2-7, dist 25-75, bid 75-88c,\n"
                 "  ≥2/3 trends aligned, BTC moved >$10\n"
                 "  toward winner in last 60s\n\n"
                 "Core:\n"
-                "/scan - current contract vs rule\n"
+                "/scan - current contract vs active strategy\n"
                 "/signals - last 10 alerts fired\n"
                 "/status - bot health\n"
                 "/health - WS feeds\n\n"
@@ -2359,6 +2209,7 @@ class MakerBot:
                 "/alerts on|off - toggle entry/exit alerts\n"
                 "/manual_size N - suggested contracts shown in alerts\n"
                 "/strategy - switch auto-strategy (only used if /auto on)\n"
+                "/rules - show active rules; /rules reload re-reads the rules file\n"
                 "/setsize NORMAL [LOW] - sizing percentages\n"
                 "/kill - halt trading\n"
                 "/resume confirm - un-halt\n\n"
@@ -2419,72 +2270,38 @@ class MakerBot:
             except Exception as e:
                 await update.message.reply_text(f"Error: {e}")
         async def cmd_trend(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            await update.message.reply_text(
-                "Scanner uses 1m/3m/5m trend lookbacks (≥2/3 aligned).\n"
-                "Uses fixed entry rules.\n"
-                "See /scan for current alignment."
-            )
-            return
-            # Legacy code below — kept for reference but unreachable
-            _legacy = lambda: None  # noqa
             if not await _check(update):
                 return
-            args = context.args
-            if not args:
-                t1 = "ON" if self._trend_1m else "OFF"
-                t3 = "ON" if self._trend_3m else "OFF"
-                t5 = "ON" if self._trend_5m else "OFF"
-                await update.message.reply_text(
-                    f"Trend filters:\n"
-                    f"  1m: {t1}\n"
-                    f"  3m: {t3}\n"
-                    f"  5m: {t5}\n\n"
-                    f"/trend on — all on\n"
-                    f"/trend off — all off\n"
-                    f"/trend 1m off — toggle specific\n"
-                    f"/trend 3m on\n"
-                    f"/trend 5m off"
-                )
-                return
-            cmd = args[0].lower()
-            if cmd == "on":
-                self._trend_1m = self._trend_3m = self._trend_5m = True
-                await update.message.reply_text("Trend: 1m ON, 3m ON, 5m ON")
-            elif cmd == "off":
-                self._trend_1m = self._trend_3m = self._trend_5m = False
-                await update.message.reply_text("Trend: ALL OFF (dangerous!)")
-            elif cmd in ("1m", "3m", "5m") and len(args) >= 2:
-                val = args[1].lower() == "on"
-                if cmd == "1m": self._trend_1m = val
-                elif cmd == "3m": self._trend_3m = val
-                elif cmd == "5m": self._trend_5m = val
-                t1 = "ON" if self._trend_1m else "OFF"
-                t3 = "ON" if self._trend_3m else "OFF"
-                t5 = "ON" if self._trend_5m else "OFF"
-                await update.message.reply_text(f"Trend: 1m {t1}, 3m {t3}, 5m {t5}")
-            else:
-                await update.message.reply_text("Usage: /trend on|off | /trend 1m|3m|5m on|off")
+            strat = self._strategies[self._active_strategy]
+            lookbacks = ", ".join(f"{n}m" for n in strat.trends) or "none"
+            await update.message.reply_text(
+                f"Trend lookbacks for {self._active_strategy}: {lookbacks}\n"
+                "Change them with the trends key in rules.toml, then /rules reload.\n"
+                "See /scan for current alignment."
+            )
 
         # Cross filter removed — strategy engine handles all filtering
 
         async def cmd_cap(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            """Change a strategy's bid range in memory (rules.toml is not edited)."""
             if not await _check(update):
                 return
             strat = self._strategies[self._active_strategy]
-            current_min = strat.get("min_bid", 0.01)
+            current_min, current_cap = strat.bid_range
             if not context.args:
                 lines = [f"Active: {self._active_strategy}  min bid: {current_min*100:.0f}c", ""]
-                if "evolved_tiers" in strat:
-                    for et in strat["evolved_tiers"]:
-                        lines.append(f"  MR 0-{et['mr_max']}: {current_min*100:.0f}c - {et['cap']*100:.0f}c")
-                else:
-                    c = strat.get("cap", 0.85)
-                    lines.append(f"  {current_min*100:.0f}c - {c*100:.0f}c")
-                lines.append(f"\n/cap min 50 — set min bid")
-                lines.append(f"/cap 85 — set max cap (all tiers)")
-                lines.append(f"/cap 50 85 — set min and max")
+                lines.append(f"  {current_min*100:.0f}c - {current_cap*100:.0f}c")
+                lines.append("\n/cap min 50 — set min bid")
+                lines.append("/cap 85 — set max cap")
+                lines.append("/cap 50 85 — set min and max")
+                lines.append("Changes last until restart or /rules reload.")
                 await update.message.reply_text("\n".join(lines))
                 return
+
+            def _set_bid_range(name, low, high):
+                old = self._strategies[name]
+                self._strategies[name] = dataclasses.replace(old, bid_range=(low, high))
+
             try:
                 args = context.args
                 # /cap min 50
@@ -2493,9 +2310,8 @@ class MakerBot:
                     if not (1 <= val <= 99):
                         await update.message.reply_text("Must be 1-99")
                         return
-                    old = current_min
-                    self._strategies[self._active_strategy]["min_bid"] = val / 100.0
-                    await update.message.reply_text(f"{self._active_strategy} min: {old*100:.0f}c → {val}c")
+                    _set_bid_range(self._active_strategy, val / 100.0, current_cap)
+                    await update.message.reply_text(f"{self._active_strategy} min: {current_min*100:.0f}c → {val}c")
                     return
 
                 # Check if first arg is a strategy name
@@ -2506,35 +2322,27 @@ class MakerBot:
                     arg_offset = 1
 
                 remaining = args[arg_offset:]
-                target_strat = self._strategies[target]
-
-                def _set_all_caps(strat, new_cap):
-                    """Set cap on strategy and all evolved tiers."""
-                    strat["cap"] = new_cap
-                    if "evolved_tiers" in strat:
-                        for et in strat["evolved_tiers"]:
-                            et["cap"] = new_cap
+                target_min = self._strategies[target].bid_range[0]
 
                 if len(remaining) == 1:
-                    # /cap 85 — set max cap on all tiers
+                    # /cap 85 — set max cap
                     cap = int(remaining[0])
                     if not (1 <= cap <= 99):
                         await update.message.reply_text("Must be 1-99")
                         return
-                    _set_all_caps(target_strat, cap / 100.0)
-                    await update.message.reply_text(f"{target} cap → {cap}c (all tiers)")
+                    _set_bid_range(target, target_min, cap / 100.0)
+                    await update.message.reply_text(f"{target} cap → {cap}c")
                 elif len(remaining) == 2:
-                    # /cap 50 85 — set min and max on all tiers
+                    # /cap 50 85 — set min and max
                     mn = int(remaining[0])
                     mx = int(remaining[1])
                     if not (1 <= mn <= 99 and 1 <= mx <= 99 and mn < mx):
                         await update.message.reply_text("Must be 1-99 and min < max")
                         return
-                    target_strat["min_bid"] = mn / 100.0
-                    _set_all_caps(target_strat, mx / 100.0)
-                    await update.message.reply_text(f"{target}: {mn}-{mx}c (all tiers)")
+                    _set_bid_range(target, mn / 100.0, mx / 100.0)
+                    await update.message.reply_text(f"{target}: {mn}-{mx}c")
                 else:
-                    await update.message.reply_text("Usage: /cap 85 | /cap min 50 | /cap 50 85 | /cap g2 50 90")
+                    await update.message.reply_text("Usage: /cap 85 | /cap min 50 | /cap 50 85 | /cap <strategy> 50 90")
             except Exception as e:
                 await update.message.reply_text(f"Error: {e}")
 
@@ -2554,36 +2362,58 @@ class MakerBot:
             if not context.args:
                 strat = self._strategies[self._active_strategy]
                 lines = [
-                    f"Active: {self._active_strategy} — {strat['name']}",
+                    f"Active: {self._active_strategy} — {strat.description}",
                     f"Vol scale: {self._vol_scale_mode}",
                     "",
                     "Available strategies:",
                 ]
                 for k, v in self._strategies.items():
                     marker = " ◀" if k == self._active_strategy else ""
-                    if v.get("sr_strategy"):
-                        lines.append(f"  /strategy {k} — {v['name']} (MR0-{v['mr_max']} SR>{v['min_sr']} d>={v['min_dist']} {v['min_bid']*100:.0f}-{v['cap']*100:.0f}c){marker}")
-                    elif "evolved_tiers" in v:
-                        tier_strs = [f"MR{t['mr_max']}:d{t['dist']}" for t in v["evolved_tiers"]]
-                        lines.append(f"  /strategy {k} — {v['name']} ({' | '.join(tier_strs)}){marker}")
-                    elif "tiers" in v:
-                        tiers_str = "/".join(str(d) for _, d in v["tiers"])
-                        lines.append(f"  /strategy {k} — {v['name']} ({tiers_str}){marker}")
-                    else:
-                        lines.append(f"  /strategy {k} — {v['name']}{marker}")
+                    lines.append(f"  /strategy {k} — {v.description}{marker}")
                 lines.append("")
-                lines.append("Vol scale: /volscale off|up|both")
+                lines.append("/rules shows the active rules; edit rules.toml and /rules reload to change them.")
                 await update.message.reply_text("\n".join(lines))
                 return
             name = context.args[0].lower()
             if name not in self._strategies:
                 await update.message.reply_text(f"Unknown strategy: {name}\nAvailable: {', '.join(self._strategies.keys())}")
                 return
+            strat = self._strategies[name]
+            try:
+                rules.check_model(strat, self._rules.source.parent, self._rules.source)
+            except rules.RulesError as e:
+                await update.message.reply_text(f"Not switched: {e}")
+                return
             old = self._active_strategy
             self._active_strategy = name
-            strat = self._strategies[name]
             logger.info("Strategy changed: %s -> %s", old, name)
-            await update.message.reply_text(f"Strategy: {old} → {name} ({strat['name']})")
+            await update.message.reply_text(f"Strategy: {old} → {name} ({strat.description})")
+
+        async def cmd_rules(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            """Show the active rules, or reload the rules file with /rules reload."""
+            if not await _check(update):
+                return
+            if context.args and context.args[0].lower() == "reload":
+                before = self._active_strategy
+                try:
+                    self._load_rules()
+                except rules.RulesError as e:
+                    await update.message.reply_text(f"Rules NOT reloaded, keeping the current ones:\n{e}")
+                    return
+                logger.info("Rules reloaded from %s (active: %s)", self._rules.source, self._active_strategy)
+                # The file's `active` strategy replaces an earlier /strategy choice.
+                changed = f" from the file (was {before})" if before != self._active_strategy else ""
+                await update.message.reply_text(
+                    f"Reloaded {self._rules.source.name}: {len(self._strategies)} strategies, "
+                    f"active {self._active_strategy}{changed}"
+                )
+                return
+            strat = self._strategies[self._active_strategy]
+            lines = [f"{self._active_strategy} — {strat.description}"]
+            lines.extend(f"  {line}" for line in rules.describe(strat))
+            lines.append("")
+            lines.append(f"File: {self._rules.source.name}  |  /rules reload")
+            await update.message.reply_text("\n".join(lines))
 
         async def cmd_volscale(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not await _check(update):
@@ -2606,17 +2436,19 @@ class MakerBot:
             await update.message.reply_text(f"Vol scale: {old} → {mode}")
 
         async def cmd_mr(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            """Change the active strategy's max minutes remaining in memory."""
             if not await _check(update):
                 return
             strat = self._strategies[self._active_strategy]
-            current_mr = strat.get("mr_max", "N/A")
+            mr_min, current_mr = strat.minutes_remaining
             if not context.args:
                 await update.message.reply_text(
                     f"Strategy: {self._active_strategy}\n"
                     f"MR max: {current_mr}\n\n"
                     f"/mr 6 — set max MR to 6\n"
                     f"/mr 9 — set max MR to 9\n"
-                    f"/mr 12 — set max MR to 12"
+                    f"/mr 12 — set max MR to 12\n"
+                    f"Changes last until restart or /rules reload."
                 )
                 return
             try:
@@ -2624,85 +2456,10 @@ class MakerBot:
                 if not (1 <= new_mr <= 15):
                     await update.message.reply_text("Must be 1-15")
                     return
-                strat["mr_max"] = new_mr
+                self._strategies[self._active_strategy] = dataclasses.replace(
+                    strat, minutes_remaining=(mr_min, new_mr))
                 logger.info("MR max: %s -> %s", current_mr, new_mr)
                 await update.message.reply_text(f"{self._active_strategy} MR: {current_mr} → {new_mr}")
-            except Exception as e:
-                await update.message.reply_text(f"Error: {e}")
-
-        async def cmd_momentum(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            if not await _check(update):
-                return
-            strat = self._strategies[self._active_strategy]
-            dv = strat.get("min_dist_vel", 0)
-            accel = strat.get("require_accel", False)
-            if not context.args:
-                await update.message.reply_text(
-                    f"Strategy: {self._active_strategy}\n"
-                    f"Momentum (dist_vel): {'>' + str(dv) if dv > 0 else 'OFF'}\n"
-                    f"Acceleration: {'ON' if accel else 'OFF'}\n\n"
-                    f"/momentum on — momentum $5/min\n"
-                    f"/momentum off — disable momentum\n"
-                    f"/momentum 10 — set min $10/min\n"
-                    f"/accel on — require acceleration\n"
-                    f"/accel off — disable acceleration"
-                )
-                return
-            cmd = context.args[0].lower()
-            if cmd == "off":
-                strat["min_dist_vel"] = 0
-                await update.message.reply_text("Momentum: OFF")
-            elif cmd == "on":
-                strat["min_dist_vel"] = 5
-                await update.message.reply_text("Momentum: ON (>$5/min)")
-            else:
-                try:
-                    val = int(cmd)
-                    strat["min_dist_vel"] = val
-                    await update.message.reply_text(f"Momentum: >${val}/min")
-                except:
-                    await update.message.reply_text("Usage: /momentum on|off|N")
-
-        async def cmd_accel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            if not await _check(update):
-                return
-            strat = self._strategies[self._active_strategy]
-            if not context.args:
-                accel = strat.get("require_accel", False)
-                await update.message.reply_text(f"Acceleration: {'ON' if accel else 'OFF'}\n\n/accel on|off")
-                return
-            cmd = context.args[0].lower()
-            if cmd == "on":
-                strat["require_accel"] = True
-                await update.message.reply_text("Acceleration: ON")
-            elif cmd == "off":
-                strat["require_accel"] = False
-                await update.message.reply_text("Acceleration: OFF")
-            else:
-                await update.message.reply_text("Usage: /accel on|off")
-
-        async def cmd_sr(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            if not await _check(update):
-                return
-            strat = self._strategies[self._active_strategy]
-            current_sr = strat.get("min_sr", 0.3)
-            if not context.args:
-                await update.message.reply_text(
-                    f"Strategy: {self._active_strategy}\n"
-                    f"Min SR: {current_sr}\n\n"
-                    f"/sr 0.3 — default\n"
-                    f"/sr 0.5 — stricter\n"
-                    f"/sr 0.7 — much stricter\n"
-                    f"/sr 1.0 — very strict"
-                )
-                return
-            try:
-                val = float(context.args[0])
-                if not (0.1 <= val <= 5.0):
-                    await update.message.reply_text("Must be 0.1-5.0")
-                    return
-                strat["min_sr"] = val
-                await update.message.reply_text(f"{self._active_strategy} SR: {current_sr} → {val}")
             except Exception as e:
                 await update.message.reply_text(f"Error: {e}")
 
@@ -2733,96 +2490,22 @@ class MakerBot:
             spread = (yes_ask - yes_bid) if (yes_ask and yes_bid) else None
             hour_utc = time.gmtime().tm_hour
 
-            # evo:1 qualification check
+            # Active strategy's decision, from the same rules.evaluate() the
+            # scan loop uses.
             strat = self._strategies[self._active_strategy]
-            candles = [float(c) for c in self.price_feed.candle_closes_1min][-6:]
-            trend_status = []
-            trends_aligned = 0
-            for n in (1, 3, 5):
-                if len(candles) > n:
-                    btc_ago = candles[-(n+1)]
-                    toward = (side == "yes" and btc_price < btc_ago) or (side == "no" and btc_price > btc_ago)
-                    trend_status.append("❌" if toward else "✅")
-                    if not toward:
-                        trends_aligned += 1
-                else:
-                    trend_status.append("?")
+            qualifies, reasons, snap = self._evaluate_entry(btc_price, strike, mr)
+            decision = "🟢 ENTER" if qualifies else "🔴 SKIP"
+            reason_str = " | ".join(reasons) if reasons else "all conditions met"
 
-            if strat.get("week1_vol20"):
-                # /scan shows the deployed scanner rule's decision.
-                # Scanner: MR 2-7, dist 25-75, bid 75-88c, trends >= 2/3, move_60 > $10
-                mr_ok = 2 <= mr <= 7
-                dist_ok = 25 <= abs_dist <= 75
-                bid_ok = our_bid is not None and 0.75 <= our_bid <= 0.88
-                trend_ok = trends_aligned >= 2
-                # BTC moved > $10 toward winner in last 60s
-                move_60 = None
-                move_ok = False
-                if len(candles) >= 2:
-                    bp_60 = candles[-2]
-                    sign = 1 if side == "yes" else -1
-                    move_60 = sign * (btc_price - bp_60)
-                    move_ok = move_60 > 10
-                qualifies = mr_ok and dist_ok and bid_ok and trend_ok and move_ok
-                decision = "🟢 ENTER" if qualifies else "🔴 SKIP"
-                reason = []
-                if not mr_ok: reason.append(f"MR {mr:.1f} out of [2,7]")
-                if not dist_ok: reason.append(f"dist ${abs_dist:.0f} out of [25,75]")
-                if not bid_ok and our_bid is not None: reason.append(f"bid {our_bid*100:.0f}c out of [75,88]")
-                if not trend_ok: reason.append(f"trends {trends_aligned}/3 (need >=2)")
-                if not move_ok:
-                    if move_60 is None: reason.append("no BTC history")
-                    else: reason.append(f"BTC move_60 ${move_60:+.0f} (need >$10 toward winner)")
-                reason_str = " | ".join(reason) if reason else "all 5 conditions met"
-            elif strat.get("bidaccel"):
-                mr_ok = strat.get("mr_min", 0) <= mr <= strat.get("mr_max", 15)
-                dist_ok = abs_dist >= strat.get("min_dist", 0)
-                bid_ok = our_bid is not None and strat.get("min_bid", 0.10) <= our_bid <= strat.get("cap", 0.99)
-                trend_ok = trends_aligned == 3
-                # Check bid acceleration — read bids at now, -60, -120, -180s
-                samples = [h for h in list(self._bid_history) if h[0] == self._current_ticker]
-                accel_ok = False
-                history_span_sec = 0
-                if len(samples) >= 4:
-                    history_span_sec = samples[-1][1] - samples[0][1]
-                    if history_span_sec >= 180:
-                        now_s = samples[-1][1]
-                        def _bid_at(t):
-                            c = min(samples, key=lambda s: abs(s[1] - t))
-                            if abs(c[1] - t) > 20: return None
-                            return c[2] if side == "yes" else c[3]
-                        b_now = _bid_at(now_s)
-                        b_60 = _bid_at(now_s - 60)
-                        b_120 = _bid_at(now_s - 120)
-                        b_180 = _bid_at(now_s - 180)
-                        if None not in (b_now, b_60, b_120, b_180):
-                            accel_ok = (b_now - b_60 >= 0.01 and
-                                        b_60 - b_120 >= 0.01 and
-                                        b_120 - b_180 >= 0.01)
-                qualifies = mr_ok and dist_ok and bid_ok and trend_ok and accel_ok
-                decision = "🟢 ENTER" if qualifies else "🔴 SKIP"
-                reason = []
-                if not mr_ok: reason.append("MR out of range")
-                if not bid_ok: reason.append("bid out of [0.10,0.99]")
-                if not trend_ok: reason.append(f"only {trends_aligned}/3 trends aligned")
-                if not accel_ok: reason.append(f"bid not rising 3 bars (hist={history_span_sec}s, n={len(samples)})")
-                reason_str = " | ".join(reason) if reason else "all conditions met"
-            elif strat.get("evo1"):
-                mr_ok = strat.get("mr_min", 1) <= mr <= strat.get("mr_max", 7)
-                dist_ok = abs_dist >= strat.get("min_dist", 0)
-                bid_ok = our_bid is not None and strat.get("min_bid", 0.55) <= our_bid <= strat.get("cap", 0.95)
-                trend_ok = trends_aligned == 3
-                qualifies = mr_ok and dist_ok and bid_ok and trend_ok
-                decision = "🟢 ENTER" if qualifies else "🔴 SKIP"
-                reason = []
-                if not mr_ok: reason.append(f"MR out of [1,7]")
-                if not bid_ok: reason.append(f"bid out of [0.55,0.95]")
-                if not trend_ok: reason.append(f"only {trends_aligned}/3 trends aligned")
-                reason_str = " | ".join(reason) if reason else "all conditions met"
-            else:
-                qualifies = False
-                decision = f"n/a (active strategy: {self._active_strategy})"
-                reason_str = ""
+            closes = [float(c) for c in self.price_feed.candle_closes_1min]
+            trend_status = []
+            for n in strat.trends:
+                if len(closes) > n:
+                    btc_ago = closes[-(n + 1)]
+                    against = (side == "yes" and btc_price < btc_ago) or (side == "no" and btc_price > btc_ago)
+                    trend_status.append(f"{n}m {'❌' if against else '✅'}")
+                else:
+                    trend_status.append(f"{n}m ?")
 
             lines = [
                 f"📊 {ticker}",
@@ -2833,10 +2516,13 @@ class MakerBot:
             if our_bid is not None:
                 lines.append(f"Our bid: {our_bid*100:.0f}c | Spread: {spread*100:.0f}c" if spread else f"Our bid: {our_bid*100:.0f}c")
                 lines.append(f"Breakeven WR: {our_bid*100:.0f}%")
-            lines.append(f"Trends (1m/3m/5m): {' '.join(trend_status)} ({trends_aligned}/3 aligned — evo:1 needs 3/3)")
+            if trend_status:
+                lines.append(f"Trends: {' '.join(trend_status)}")
             lines.append(f"Strategy: {self._active_strategy}")
-            if strat.get("evo1") or strat.get("bidaccel") or strat.get("week1_vol20"):
-                lines.append(f"Decision: {decision} — {reason_str}")
+            if strat.model:
+                prob = "n/a" if snap.model_prob is None else f"{snap.model_prob:.2f}"
+                lines.append(f"Model: {prob} (needs {strat.min_model_prob:.2f})")
+            lines.append(f"Decision: {decision} — {reason_str}")
             await update.message.reply_text("\n".join(lines))
 
         app.add_handler(CommandHandler("scan", cmd_scan))
@@ -2912,10 +2598,8 @@ class MakerBot:
         app.add_handler(CommandHandler("manual_size", cmd_manual_size))
 
         app.add_handler(CommandHandler("mr", cmd_mr))
-        app.add_handler(CommandHandler("momentum", cmd_momentum))
-        app.add_handler(CommandHandler("accel", cmd_accel))
-        app.add_handler(CommandHandler("sr", cmd_sr))
         app.add_handler(CommandHandler("strategy", cmd_strategy))
+        app.add_handler(CommandHandler("rules", cmd_rules))
         app.add_handler(CommandHandler("volscale", cmd_volscale))
         app.add_handler(CommandHandler("cap", cmd_cap))
         app.add_handler(CommandHandler("help", cmd_help))
@@ -2941,7 +2625,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.dry_run:
         logger.info("DRY RUN MODE -- no real orders will be placed")
-    bot = MakerBot(dry_run=args.dry_run, auto_trade=args.auto)
+    try:
+        bot = MakerBot(dry_run=args.dry_run, auto_trade=args.auto)
+    except rules.RulesError as e:
+        sys.exit(f"Invalid rules: {e}")
     try:
         asyncio.run(bot.run())
     except KeyboardInterrupt:

@@ -1,0 +1,60 @@
+# Model config for `python -m lab train` (needs requirements-ml.txt).
+#
+# The trainer samples every downloaded contract at the minutes left below.
+# Each row describes the side in the money at that minute, the side the bot
+# buys, and its label is 1 if that side won. The earliest contracts train the
+# model and the latest test_fraction of them test it. The model and its info
+# file are saved as models/<name>.joblib and models/<name>.json.
+#
+# To use the model, add it to a strategy in rules.toml:
+#
+#   model = "models/my_model.joblib"
+#   min_model_prob = 0.9
+#
+#   name               model name, used for the file names
+#   data               folder written by `python -m lab fetch`
+#   start, end         optional UTC days (YYYY-MM-DD, both included) to train
+#                      and test on; leave later days out to backtest on them
+#   features           names from `python -m lab train --list-features`
+#   minutes_remaining  minutes left at which each contract is sampled (1-14);
+#                      pick minutes inside the strategy's own window
+#   test_fraction      share of contracts, the latest, held out for testing
+#   model              "gradient_boosting" or "logistic_regression"; its
+#                      parameters come from the table with the same name and
+#                      are passed to scikit-learn as they are
+
+name = "my_model"
+data = "data"
+# start = "2026-12-01"
+# end = "2026-12-07"
+
+features = [
+    "minutes_remaining",
+    "distance",
+    "random_walk_prob",
+    "trend_1m",
+    "trend_5m",
+    "trend_15m",
+    "avg_move_15m",
+    "move_ratio_15_60",
+    "market_prob",
+    "spread",
+    "bid_change_1m",
+]
+minutes_remaining = [2, 4, 7, 10]
+test_fraction = 0.3
+model = "gradient_boosting"
+
+# sklearn.ensemble.GradientBoostingClassifier
+[gradient_boosting]
+n_estimators = 200
+max_depth = 3
+learning_rate = 0.05
+subsample = 0.8
+min_samples_leaf = 20
+random_state = 7
+
+# sklearn.linear_model.LogisticRegression, after scaling each feature
+[logistic_regression]
+C = 1.0
+max_iter = 1000

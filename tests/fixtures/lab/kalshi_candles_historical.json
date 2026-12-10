@@ -1,0 +1,20 @@
+{
+ "ticker": "KXBTC15M-26OCT011200-00",
+ "candlesticks": [
+  {"end_period_ts":1790869560,"yes_bid":{"close":"0.7400","high":"0.7400","low":"0.0000","open":"0.0000"},"yes_ask":{"close":"0.7500","high":"0.8000","low":"0.5800","open":"0.8000"},"price":{"close":"0.7500"},"volume":"139164.84"},
+  {"end_period_ts":1790869620,"yes_bid":{"close":"0.6800","high":"0.8100","low":"0.6800","open":"0.7400"},"yes_ask":{"close":"0.6900","high":"0.8200","low":"0.6900","open":"0.7500"},"price":{"close":"0.6800"},"volume":"161530.85"},
+  {"end_period_ts":1790869680,"yes_bid":{"close":"0.8400","high":"0.8400","low":"0.6500","open":"0.6800"},"yes_ask":{"close":"0.8500","high":"0.8500","low":"0.6700","open":"0.6900"},"price":{"close":"0.8400"},"volume":"182467.41"},
+  {"end_period_ts":1790869740,"yes_bid":{"close":"0.9490","high":"0.9490","low":"0.8400","open":"0.8400"},"yes_ask":{"close":"0.9500","high":"0.9500","low":"0.8500","open":"0.8500"},"price":{"close":"0.9490"},"volume":"175512.40"},
+  {"end_period_ts":1790869800,"yes_bid":{"close":"0.9460","high":"0.9590","low":"0.9150","open":"0.9490"},"yes_ask":{"close":"0.9470","high":"0.9600","low":"0.9210","open":"0.9500"},"price":{"close":"0.9460"},"volume":"170116.08"},
+  {"end_period_ts":1790869860,"yes_bid":{"close":"0.9400","high":"0.9630","low":"0.9290","open":"0.9460"},"yes_ask":{"close":"0.9410","high":"0.9650","low":"0.9320","open":"0.9470"},"price":{"close":"0.9400"},"volume":"148750.85"},
+  {"end_period_ts":1790869920,"yes_bid":{"close":"0.9470","high":"0.9620","low":"0.9220","open":"0.9400"},"yes_ask":{"close":"0.9480","high":"0.9640","low":"0.9230","open":"0.9410"},"price":{"close":"0.9470"},"volume":"114584.89"},
+  {"end_period_ts":1790869980,"yes_bid":{"close":"0.9620","high":"0.9640","low":"0.9320","open":"0.9470"},"yes_ask":{"close":"0.9630","high":"0.9660","low":"0.9330","open":"0.9480"},"price":{"close":"0.9610"},"volume":"95788.31"},
+  {"end_period_ts":1790870040,"yes_bid":{"close":"0.9670","high":"0.9680","low":"0.9440","open":"0.9620"},"yes_ask":{"close":"0.9680","high":"0.9720","low":"0.9450","open":"0.9630"},"price":{"close":"0.9660"},"volume":"94952.35"},
+  {"end_period_ts":1790870100,"yes_bid":{"close":"0.9820","high":"0.9860","low":"0.9620","open":"0.9670"},"yes_ask":{"close":"0.9830","high":"0.9870","low":"0.9640","open":"0.9680"},"price":{"close":"0.9830"},"volume":"152589.72"},
+  {"end_period_ts":1790870160,"yes_bid":{"close":"0.9900","high":"0.9910","low":"0.9810","open":"0.9820"},"yes_ask":{"close":"0.9910","high":"0.9930","low":"0.9830","open":"0.9830"},"price":{"close":"0.9900"},"volume":"179137.78"},
+  {"end_period_ts":1790870220,"yes_bid":{"close":"0.9980","high":"0.9980","low":"0.9900","open":"0.9900"},"yes_ask":{"close":"0.9990","high":"0.9990","low":"0.9910","open":"0.9910"},"price":{"close":"0.9980"},"volume":"307630.00"},
+  {"end_period_ts":1790870280,"yes_bid":{"close":"0.9990","high":"0.9990","low":"0.9980","open":"0.9980"},"yes_ask":{"close":"1.0000","high":"1.0000","low":"0.9990","open":"0.9990"},"price":{"close":"0.9990"},"volume":"402040.60"},
+  {"end_period_ts":1790870340,"yes_bid":{"close":"0.9990","high":"0.9990","low":"0.9990","open":"0.9990"},"yes_ask":{"close":"1.0000","high":"1.0000","low":"1.0000","open":"1.0000"},"price":{"close":"0.9990"},"volume":"144165.90"},
+  {"end_period_ts":1790870400,"yes_bid":{"close":"0.9990","high":"0.9990","low":"0.9990","open":"0.9990"},"yes_ask":{"close":"1.0000","high":"1.0000","low":"1.0000","open":"1.0000"},"price":{"close":"0.9990"},"volume":"104368.15"}
+ ]
+}

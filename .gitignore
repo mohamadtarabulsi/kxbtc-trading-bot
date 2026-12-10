@@ -39,3 +39,7 @@ models/
 private/
 corpus/
 logs/
+
+# downloaded by `python -m lab fetch`, and backtest trade lists
+data/
+trades*.csv

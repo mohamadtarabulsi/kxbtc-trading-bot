@@ -1,0 +1,7 @@
+{
+ "cursor": "",
+ "markets": [
+  {"ticker":"KXBTC15M-26DEC080345-45","event_ticker":"KXBTC15M-26DEC080345","status":"finalized","open_time":"2026-12-08T08:30:00Z","close_time":"2026-12-08T08:45:00Z","strike_type":"greater_or_equal","floor_strike":47399.06,"expiration_value":"47431.12","result":"yes"},
+  {"ticker":"KXBTC15M-26DEC080330-30","event_ticker":"KXBTC15M-26DEC080330","status":"finalized","open_time":"2026-12-08T08:15:00Z","close_time":"2026-12-08T08:30:00Z","strike_type":"greater_or_equal","floor_strike":47576.66,"expiration_value":"47399.06","result":"no"}
+ ]
+}

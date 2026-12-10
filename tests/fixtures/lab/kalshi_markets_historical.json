@@ -1,0 +1,6 @@
+{
+ "cursor": "",
+ "markets": [
+  {"ticker":"KXBTC15M-26OCT011200-00","event_ticker":"KXBTC15M-26OCT011200","status":"finalized","open_time":"2026-10-01T15:45:00Z","close_time":"2026-10-01T16:00:00Z","strike_type":"greater_or_equal","floor_strike":83816.31,"expiration_value":"84085.18","result":"yes"}
+ ]
+}

@@ -1,0 +1,85 @@
+# Entry rules for maker_bot.py.
+#
+# Each [strategies.<name>] table is one strategy. The bot enters only when
+# every condition of the active strategy holds. Pick the active strategy
+# below, or switch at run time with /strategy <name> in Telegram. After
+# editing, check the file with `python rules.py`, then restart the bot or
+# send /rules reload. Point KXBTC_RULES at another file to use it instead.
+# To see how a strategy would have entered on past contracts, run
+# `python -m lab fetch --days 7` and `python -m lab backtest --all`
+# (see lab/README.md). The README has a table of every key.
+#
+# "Our side" is YES when BTC is above the strike and NO otherwise. Prices
+# are in dollars, so 0.75 means 75c.
+#
+#   description         text shown in Telegram
+#   minutes_remaining   [low, high] minutes left on the contract (required)
+#   bid_range           [low, high] bid for our side (required)
+#   min_distance        |BTC - strike| must be at least this many dollars (default 0)
+#   min_avg_move        the average absolute 1-minute BTC move must be at least
+#                       this many dollars (default 0 = off)
+#   avg_move_window     how many 1-minute closes that average uses (default 1500,
+#                       about 25 hours, which is all the bot keeps)
+#   trends              lookbacks in minutes (default [] = off). For each n, BTC
+#                       must not be below (YES) or above (NO) the 1-minute close
+#                       n minutes before the latest close.
+#   max_spread          yes ask - yes bid must be at most this (default 0.10)
+#   bid_rising_minutes  our bid must have risen at least 1c in each of the last
+#                       n minutes (default 0 = off, at most 6)
+#   model               model file from `python -m lab train`, relative to this
+#                       file (optional; needs requirements-ml.txt)
+#   min_model_prob      lowest model probability that our side wins; set it
+#                       together with model
+#
+# While an order rests, the bot cancels it if BTC crosses the strike or the
+# trends or min_avg_move stop holding, and reposts it as the bid moves
+# within bid_range. A model is checked when the order is first posted.
+
+active = "trend_vol_floor"
+
+# Late in the contract at a high bid, when the 1-, 3- and 5-minute trends
+# agree with our side and BTC has been moving at least $20 a minute.
+[strategies.trend_vol_floor]
+description = "Trend alignment + volatility floor"
+minutes_remaining = [0, 7]
+min_distance = 0
+min_avg_move = 20
+avg_move_window = 1500
+trends = [1, 3, 5]
+bid_range = [0.75, 0.94]
+max_spread = 0.10
+
+# Any time in the contract at almost any bid, when our bid has climbed at
+# least 1c in each of the last three minutes and the trends agree.
+[strategies.bid_acceleration]
+description = "Bid acceleration + trend alignment"
+minutes_remaining = [0, 15]
+min_distance = 0
+trends = [1, 3, 5]
+bid_range = [0.10, 0.99]
+max_spread = 0.10
+bid_rising_minutes = 3
+
+# Trend alignment alone: no volatility floor and a wider bid range, from
+# 7 down to 1 minute left.
+[strategies.trend_wide_bid]
+description = "Trend alignment, wide bid range"
+minutes_remaining = [1, 7]
+min_distance = 0
+trends = [1, 3, 5]
+bid_range = [0.55, 0.95]
+max_spread = 0.10
+
+# A strategy can also ask a model you trained with `python -m lab train` for
+# the chance that our side wins, and enter only above a threshold. Train one
+# (see model.toml), then remove the # signs and backtest it on days after
+# its training window:
+#
+# [strategies.trend_with_model]
+# description = "Trend alignment + my model"
+# minutes_remaining = [2, 10]
+# trends = [1, 3, 5]
+# bid_range = [0.55, 0.95]
+# max_spread = 0.10
+# model = "models/my_model.joblib"
+# min_model_prob = 0.9
