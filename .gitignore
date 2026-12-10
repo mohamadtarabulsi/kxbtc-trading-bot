@@ -18,6 +18,8 @@ logs/
 !.env.example
 *.pem
 *.key
+*.p8
+kalshi-key*.txt
 *.sqlite*
 *.log
 *.db-*
