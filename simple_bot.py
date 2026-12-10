@@ -65,6 +65,7 @@ class SimpleBot:
         load_dotenv()
 
         self.kalshi = KalshiClient()
+        self.kalshi.on_orders_paused = self._on_orders_paused
         self.price_feed = PriceFeed()
         self.risk = None
         self.telegram = None
@@ -104,6 +105,13 @@ class SimpleBot:
 
         # Settlement dedup
         self._settled_tickers = set()
+
+    async def _on_orders_paused(self, message):
+        """Alert the operator when the Kalshi client pauses order placement."""
+        if self.telegram:
+            await self.telegram.send(message, level="CRITICAL")
+        else:
+            logger.error(message)
 
     async def get_current_bankroll(self):
         """Real balance from Kalshi API. Cached 30 seconds."""
